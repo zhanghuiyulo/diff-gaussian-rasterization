@@ -258,6 +258,14 @@ __global__ void preprocessCUDA(int P, int D, int M,
 #define DGR_CACHE_RGB
 #endif
 
+#if !defined(DGR_DISABLE_FORWARD_CULLING)
+#define DGR_FORWARD_CULLING
+#endif
+
+#if !defined(DGR_DISABLE_SKIP_FIRST_VOTE)
+#define DGR_SKIP_FIRST_VOTE
+#endif
+
 #if !defined(DGR_DISABLE_FORWARD_UNROLL)
 #define DGR_FORWARD_UNROLL
 #endif
@@ -320,8 +328,13 @@ renderCUDA(
 	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
 	{
 		// End if entire block votes that it is done rasterizing
+#ifdef DGR_SKIP_FIRST_VOTE
+        // Every tile starts with a valid pixel and no previous batch to synchronize.
+        if (i > 0 && __syncthreads_count(done) == BLOCK_SIZE)
+#else
 		int num_done = __syncthreads_count(done);
 		if (num_done == BLOCK_SIZE)
+#endif
 			break;
 
 		// Collectively fetch per-Gaussian data from global to shared
@@ -355,7 +368,12 @@ renderCUDA(
 			float2 d = { xy.x - pixf.x, xy.y - pixf.y };
 			float4 con_o = collected_conic_opacity[j];
 			float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+#ifdef DGR_FORWARD_CULLING
+            // exp(-5.55) < 1/255. Keep the exact alpha test below.
+            if (power > 0.0f || (power < -5.55f && con_o.w <= 1.0f))
+#else
 			if (power > 0.0f)
+#endif
 				continue;
 
 			// Eq. (2) from 3D Gaussian splatting paper.
