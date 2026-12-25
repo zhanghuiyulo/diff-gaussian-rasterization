@@ -252,6 +252,18 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	tiles_touched[idx] = (rect_max.y - rect_min.y) * (rect_max.x - rect_min.x);
 }
 
+#ifdef __HIP_DEVICE_COMPILE__
+
+#if !defined(DGR_DISABLE_CACHE_RGB) && NUM_CHANNELS == 3
+#define DGR_CACHE_RGB
+#endif
+
+#if !defined(DGR_DISABLE_FORWARD_UNROLL)
+#define DGR_FORWARD_UNROLL
+#endif
+
+#endif
+
 // Main rasterization method. Collaboratively works on one tile per
 // block, each thread treats one pixel. Alternates between fetching 
 // and rasterizing data.
@@ -289,7 +301,12 @@ renderCUDA(
 	int toDo = range.y - range.x;
 
 	// Allocate storage for batches of collectively fetched data.
+#ifdef DGR_CACHE_RGB
+    // Cache one plane per channel so all waves can reuse the batch.
+    __shared__ float collected_colors[CHANNELS * BLOCK_SIZE];
+#else
 	__shared__ int collected_id[BLOCK_SIZE];
+#endif
 	__shared__ float2 collected_xy[BLOCK_SIZE];
 	__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
 
@@ -312,13 +329,21 @@ renderCUDA(
 		if (range.x + progress < range.y)
 		{
 			int coll_id = point_list[range.x + progress];
+#ifdef DGR_CACHE_RGB
+            for (int ch = 0; ch < CHANNELS; ch++)
+                collected_colors[ch * BLOCK_SIZE + block.thread_rank()] = features[coll_id * CHANNELS + ch];
+#else
 			collected_id[block.thread_rank()] = coll_id;
+#endif
 			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
 			collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
 		}
 		block.sync();
 
 		// Iterate over current batch
+#ifdef DGR_FORWARD_UNROLL
+#pragma unroll 4
+#endif
 		for (int j = 0; !done && j < min(BLOCK_SIZE, toDo); j++)
 		{
 			// Keep track of current position in range
@@ -349,7 +374,11 @@ renderCUDA(
 
 			// Eq. (3) from 3D Gaussian splatting paper.
 			for (int ch = 0; ch < CHANNELS; ch++)
+#ifdef DGR_CACHE_RGB
+                C[ch] += collected_colors[ch * BLOCK_SIZE + j] * alpha * T;
+#else
 				C[ch] += features[collected_id[j] * CHANNELS + ch] * alpha * T;
+#endif
 
 			T = test_T;
 
