@@ -392,14 +392,21 @@ __global__ void preprocessCUDA(
 		computeCov3D(idx, scales[idx], scale_modifier, rotations[idx], dL_dcov3D, dL_dscale, dL_drot);
 }
 
-#if defined(__HIP__) && defined(__AMDGCN__) && !defined(DGR_DISABLE_RDNA3) && \
-	defined(__has_builtin)
+#ifdef __HIP_DEVICE_COMPILE__
+
+#if !defined(DGR_DISABLE_WAVE_REDUCTION) && !defined(DGR_DISABLE_RDNA3) && defined(__has_builtin)
 #if __has_builtin(__builtin_amdgcn_wave_reduce_fadd_f32) && \
-	__has_builtin(__builtin_amdgcn_wave_reduce_max_u32) && \
-	__has_builtin(__builtin_amdgcn_readfirstlane)
+    __has_builtin(__builtin_amdgcn_wave_reduce_max_u32) && \
+    __has_builtin(__builtin_amdgcn_readfirstlane)
 #define DGR_WAVE_REDUCTION
 #endif
 #endif
+
+#if !defined(DGR_DISABLE_WAVE_TILING_AND_CULLING)
+#define DGR_WAVE_TILING_AND_CULLING
+#endif
+
+#endif // __HIP_DEVICE_COMPILE__
 
 // Backward version of the rendering procedure.
 template <uint32_t C>
@@ -425,13 +432,31 @@ renderCUDA(
 	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
 	const uint2 pix_min = { block.group_index().x * BLOCK_X, block.group_index().y * BLOCK_Y };
 	const uint2 pix_max = { min(pix_min.x + BLOCK_X, W), min(pix_min.y + BLOCK_Y , H) };
+#if defined(DGR_WAVE_TILING_AND_CULLING) && BLOCK_X == 16 && BLOCK_Y == 16
+    // Map each wave to a compact rectangle of pixels.
+    constexpr unsigned wave_width = 8;
+    constexpr unsigned waves_per_row = BLOCK_X / wave_width;
+    const unsigned wave_height = warpSize / wave_width;
+    const unsigned tid = block.thread_rank();
+    const unsigned lane = tid % warpSize;
+    const unsigned wave = tid / warpSize;
+    const uint2 pix = {
+        pix_min.x + (wave % waves_per_row) * wave_width + lane % wave_width,
+        pix_min.y + (wave / waves_per_row) * wave_height + lane / wave_width
+    };
+#else
 	const uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };
+#endif
 	const uint32_t pix_id = W * pix.y + pix.x;
 	const float2 pixf = { (float)pix.x, (float)pix.y };
 
 	const bool inside = pix.x < W&& pix.y < H;
 	const uint2 range = ranges[block.group_index().y * horizontal_blocks + block.group_index().x];
 
+#ifdef DGR_WAVE_TILING_AND_CULLING
+    if (range.x == range.y)
+        return;
+#endif
 	const int rounds = ((range.y - range.x + BLOCK_SIZE - 1) / BLOCK_SIZE);
 
 	bool done = !inside;
@@ -511,7 +536,12 @@ renderCUDA(
 			const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
 			const float4 con_o = collected_conic_opacity[j];
 			const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+#ifdef DGR_WAVE_TILING_AND_CULLING
+            // exp(-5.55) < 1/255. Retain the exact alpha check below.
+            if (power > 0.0f || (power < -5.55f && con_o.w <= 1.0f))
+#else
 			if (power > 0.0f)
+#endif
 				continue;
 
 			const float G = exp(power);
