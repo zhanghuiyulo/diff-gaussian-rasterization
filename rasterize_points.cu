@@ -121,6 +121,31 @@ RasterizeGaussiansCUDA(
   return std::make_tuple(rendered, out_color, radii, geomBuffer, binningBuffer, imgBuffer);
 }
 
+#if defined(__HIP__) && !defined(DGR_DISABLE_BATCHED_GRADIENT_ZERO)
+#define DGR_BATCHED_GRADIENT_ZERO
+// Clear contiguous tensors in one launch, with adjacent lanes writing adjacent floats.
+static __global__ void zeroGradients(size_t P, size_t M,
+    float* means3D, float* means2D, float* colors, float* conic, float* opacity,
+    float* cov3D, float* sh, float* scales, float* rotations)
+{
+    const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= P)
+        return;
+
+    opacity[idx] = 0.0f;
+    for (int i = 0; i < 3; ++i)
+        means3D[idx + i * P] = means2D[idx + i * P] = scales[idx + i * P] = 0.0f;
+    for (int i = 0; i < 4; ++i)
+        conic[idx + i * P] = rotations[idx + i * P] = 0.0f;
+    for (int i = 0; i < NUM_CHANNELS; ++i)
+        colors[idx + i * P] = 0.0f;
+    for (int i = 0; i < 6; ++i)
+        cov3D[idx + i * P] = 0.0f;
+    for (size_t i = 0; i < 3 * M; ++i)
+        sh[idx + i * P] = 0.0f;
+}
+#endif
+
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
  RasterizeGaussiansBackwardCUDA(
  	const torch::Tensor& background,
@@ -155,6 +180,18 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	M = sh.size(1);
   }
 
+#ifdef DGR_BATCHED_GRADIENT_ZERO
+    const auto options = means3D.options();
+    auto dL_dmeans3D = torch::empty({P, 3}, options);
+    auto dL_dmeans2D = torch::empty({P, 3}, options);
+    auto dL_dcolors = torch::empty({P, NUM_CHANNELS}, options);
+    auto dL_dconic = torch::empty({P, 2, 2}, options);
+    auto dL_dopacity = torch::empty({P, 1}, options);
+    auto dL_dcov3D = torch::empty({P, 6}, options);
+    auto dL_dsh = torch::empty({P, M, 3}, options);
+    auto dL_dscales = torch::empty({P, 3}, options);
+    auto dL_drotations = torch::empty({P, 4}, options);
+#else
   torch::Tensor dL_dmeans3D = torch::zeros({P, 3}, means3D.options());
   torch::Tensor dL_dmeans2D = torch::zeros({P, 3}, means3D.options());
   torch::Tensor dL_dcolors = torch::zeros({P, NUM_CHANNELS}, means3D.options());
@@ -164,9 +201,16 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
   torch::Tensor dL_dsh = torch::zeros({P, M, 3}, means3D.options());
   torch::Tensor dL_dscales = torch::zeros({P, 3}, means3D.options());
   torch::Tensor dL_drotations = torch::zeros({P, 4}, means3D.options());
+#endif
   
   if(P != 0)
   {  
+#ifdef DGR_BATCHED_GRADIENT_ZERO
+    zeroGradients<<<(P + 255) / 256, 256>>>(P, M,
+        dL_dmeans3D.data_ptr<float>(), dL_dmeans2D.data_ptr<float>(), dL_dcolors.data_ptr<float>(),
+        dL_dconic.data_ptr<float>(), dL_dopacity.data_ptr<float>(), dL_dcov3D.data_ptr<float>(),
+        dL_dsh.data_ptr<float>(), dL_dscales.data_ptr<float>(), dL_drotations.data_ptr<float>());
+#endif
 	  CudaRasterizer::Rasterizer::backward(P, degree, M, R,
 	  background.contiguous().data<float>(),
 	  W, H, 

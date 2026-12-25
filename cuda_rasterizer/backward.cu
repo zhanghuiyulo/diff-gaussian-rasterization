@@ -135,12 +135,15 @@ __device__ void computeColorFromSH(int idx, int deg, int max_coeffs, const glm::
 	dL_dmeans[idx] += glm::vec3(dL_dmean.x, dL_dmean.y, dL_dmean.z);
 }
 
-// Backward version of INVERSE 2D covariance matrix computation
-// (due to length launched as separate kernel before other 
-// backward steps contained in preprocess)
+// The covariance and preprocessing gradients depend only on the same Gaussian.
+#if defined(__HIP__) && !defined(DGR_DISABLE_FUSED_BACKWARD_PREPROCESS)
+#define DGR_FUSED_BACKWARD_PREPROCESS
+__device__ __forceinline__ void computeCov2DCUDA(int idx, const float3* means,
+#else
 __global__ void computeCov2DCUDA(int P,
 	const float3* means,
 	const int* radii,
+#endif
 	const float* cov3Ds,
 	const float h_x, float h_y,
 	const float tan_fovx, float tan_fovy,
@@ -149,9 +152,11 @@ __global__ void computeCov2DCUDA(int P,
 	float3* dL_dmeans,
 	float* dL_dcov)
 {
+#ifndef DGR_FUSED_BACKWARD_PREPROCESS
 	auto idx = cg::this_grid().thread_rank();
 	if (idx >= P || !(radii[idx] > 0))
 		return;
+#endif
 
 	// Reading location of 3D covariance for this Gaussian
 	const float* cov3D = cov3Ds + 6 * idx;
@@ -337,11 +342,13 @@ __device__ void computeCov3D(int idx, const glm::vec3 scale, float mod, const gl
 	*dL_drot = float4{ dL_dq.x, dL_dq.y, dL_dq.z, dL_dq.w };//dnormvdv(float4{ rot.x, rot.y, rot.z, rot.w }, float4{ dL_dq.x, dL_dq.y, dL_dq.z, dL_dq.w });
 }
 
-// Backward pass of the preprocessing steps, except
-// for the covariance computation and inversion
-// (those are handled by a previous kernel call)
+// Backward pass for per-Gaussian preprocessing.
 template<int C>
 __global__ void preprocessCUDA(
+#ifdef DGR_FUSED_BACKWARD_PREPROCESS
+    const float* cov3Ds, float focal_x, float focal_y, float tan_fovx, float tan_fovy,
+    const float* viewmatrix, const float* dL_dconic,
+#endif
 	int P, int D, int M,
 	const float3* means,
 	const int* radii,
@@ -364,6 +371,10 @@ __global__ void preprocessCUDA(
 	if (idx >= P || !(radii[idx] > 0))
 		return;
 
+#ifdef DGR_FUSED_BACKWARD_PREPROCESS
+    computeCov2DCUDA(idx, means, cov3Ds, focal_x, focal_y, tan_fovx, tan_fovy,
+        viewmatrix, dL_dconic, (float3*)dL_dmeans, dL_dcov3D);
+#endif
 	float3 m = means[idx];
 
 	// Taking care of gradients from the screenspace points
@@ -404,6 +415,10 @@ __global__ void preprocessCUDA(
 
 #if !defined(DGR_DISABLE_WAVE_TILING_AND_CULLING)
 #define DGR_WAVE_TILING_AND_CULLING
+#endif
+
+#if !defined(DGR_DISABLE_CACHE_BACKGROUND_DOT)
+#define DGR_CACHE_BACKGROUND_DOT
 #endif
 
 #endif // __HIP_DEVICE_COMPILE__
@@ -497,6 +512,14 @@ renderCUDA(
 	const float ddelx_dx = 0.5 * W;
 	const float ddely_dy = 0.5 * H;
 
+#ifdef DGR_CACHE_BACKGROUND_DOT
+    // The background term is constant across all contributors to this pixel.
+    float bg_dot_dpixel = 0.0f;
+    if (inside && last_contributor)
+        for (int ch = 0; ch < C; ++ch)
+            bg_dot_dpixel += bg_color[ch] * dL_dpixel[ch];
+#endif
+
 	// Traverse all Gaussians
 	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
 	{
@@ -581,10 +604,15 @@ renderCUDA(
 
 			// Account for fact that alpha also influences how much of
 			// the background color is added if nothing left to blend
+#ifdef DGR_CACHE_BACKGROUND_DOT
+            if (bg_dot_dpixel != 0.0f)
+                dL_dalpha += (-T_final / (1.f - alpha)) * bg_dot_dpixel;
+#else
 			float bg_dot_dpixel = 0;
 			for (int i = 0; i < C; i++)
 				bg_dot_dpixel += bg_color[i] * dL_dpixel[i];
 			dL_dalpha += (-T_final / (1.f - alpha)) * bg_dot_dpixel;
+#endif
 
 
 			// Helpful reusable temporary variables
@@ -660,6 +688,7 @@ void BACKWARD::preprocess(
 	glm::vec3* dL_dscale,
 	glm::vec4* dL_drot)
 {
+#ifndef DGR_FUSED_BACKWARD_PREPROCESS
 	// Propagate gradients for the path of 2D conic matrix computation. 
 	// Somewhat long, thus it is its own kernel rather than being part of 
 	// "preprocess". When done, loss gradient w.r.t. 3D means has been
@@ -677,11 +706,15 @@ void BACKWARD::preprocess(
 		dL_dconic,
 		(float3*)dL_dmean3D,
 		dL_dcov3D);
+#endif
 
 	// Propagate gradients for remaining steps: finish 3D mean gradients,
 	// propagate color gradients to SH (if desireD), propagate 3D covariance
 	// matrix gradients to scale and rotation.
 	preprocessCUDA<NUM_CHANNELS><<<(P + 255) / 256, 256>>>(
+#ifdef DGR_FUSED_BACKWARD_PREPROCESS
+        cov3Ds, focal_x, focal_y, tan_fovx, tan_fovy, viewmatrix, dL_dconic,
+#endif
 		P, D, M,
 		(float3*)means3D,
 		radii,
