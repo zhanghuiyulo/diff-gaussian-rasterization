@@ -64,8 +64,16 @@ RasterizeGaussiansCUDA(
   auto int_opts = means3D.options().dtype(torch::kInt32);
   auto float_opts = means3D.options().dtype(torch::kFloat32);
 
+#if defined(__HIP__)
+    // For nonempty input, preprocessing sets every radius and rendering writes every pixel.
+    torch::Tensor out_color = torch::empty({NUM_CHANNELS, H, W}, float_opts);
+    if (P == 0)
+        out_color.zero_();
+    torch::Tensor radii = torch::empty({P}, int_opts);
+#else
   torch::Tensor out_color = torch::full({NUM_CHANNELS, H, W}, 0.0, float_opts);
   torch::Tensor radii = torch::full({P}, 0, means3D.options().dtype(torch::kInt32));
+#endif
   
   torch::Device device(torch::kCUDA);
   torch::TensorOptions options(torch::kByte);
